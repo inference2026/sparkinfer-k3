@@ -203,10 +203,16 @@ __global__ void attn_res_mix_kernel(float* __restrict__ out,
                                     const float* __restrict__ ckpts,
                                     const float* __restrict__ cur,
                                     const float* __restrict__ score_w,
-                                    int n_embd, int n_ckpt, float eps,
-                                    float* __restrict__ scratch) {
+                                    int n_embd, int n_ckpt, float eps) {
     __shared__ float shm[BLOCK / 32 + 1];
-    float* scores = scratch;              // n_ckpt + 1
+    // n_ckpt + 1 softmax scores. These used to live in a device buffer the launcher
+    // cudaMallocAsync'd and cudaFreeAsync'd on EVERY call — two driver calls per layer
+    // per token, 93 layers, for at most 9 floats. The bank is capped at
+    // ceil(n_layers / attn_res.block_size) checkpoints, so this is always tiny and
+    // always known at launch. Dynamic shared memory costs nothing to reserve and the
+    // weighted-sum loop below re-reads every score once per element, which is now a
+    // shared-memory read instead of a global one.
+    extern __shared__ float scores[];     // n_ckpt + 1
 
     // --- score the banked checkpoints ---
     for (int c = 0; c < n_ckpt; ++c) {
@@ -1120,11 +1126,12 @@ void attn_res_mix_f32(float* out, const float* ckpts, const float* cur,
                         cudaMemcpyDeviceToDevice, stream);
         return;
     }
-    float* scratch = nullptr;
-    cudaMallocAsync(&scratch, (size_t)(n_ckpt + 1) * sizeof(float), stream);
-    attn_res_mix_kernel<256><<<1, 256, 0, stream>>>(
-        out, ckpts, cur, score_w, n_embd, n_ckpt, eps, scratch);
-    cudaFreeAsync(scratch, stream);
+    // The scores ride in dynamic shared memory — see the kernel. This used to be a
+    // cudaMallocAsync/cudaFreeAsync pair per call, i.e. 186 driver calls per token
+    // across 93 layers, to hold at most 9 floats.
+    const size_t shm = (size_t)(n_ckpt + 1) * sizeof(float);
+    attn_res_mix_kernel<256><<<1, 256, shm, stream>>>(
+        out, ckpts, cur, score_w, n_embd, n_ckpt, eps);
 }
 
 void kda_conv_step_f32(float* out, float* state, const float* x, const float* w,
