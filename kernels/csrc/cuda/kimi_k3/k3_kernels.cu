@@ -97,8 +97,12 @@ __global__ void kda_decode_step_kernel(float* __restrict__ out, float* __restric
     extern __shared__ float smem[];
     float* s_k  = smem;                       // head_dim
     float* s_q  = s_k + head_dim;             // head_dim
-    float* s_sk = s_q + head_dim;             // head_dim  (sk, then reused for d)
-    float* s_ge = s_sk + head_dim;            // head_dim  exp(g[i]), i = CONTRACTION index
+    float* s_ge = s_q + head_dim;             // head_dim  exp(g[i]), i = CONTRACTION index
+    // NO s_sk. It used to hold sk and then d, but every access to it was
+    // s_sk[threadIdx.x] from the owning thread itself — the value never crossed a
+    // thread boundary, so it was a shared-memory round trip and three __syncthreads()
+    // guarding data nobody else read. Both sk and d live in registers below. This also
+    // drops the dynamic shared request from 4*head_dim to 3*head_dim floats.
 
     s_k[j] = kh[j];
     s_q[j] = qh[j];
@@ -137,25 +141,36 @@ __global__ void kda_decode_step_kernel(float* __restrict__ out, float* __restric
     //     EXECUTES: llama-context.cpp sets cparams.fused_gdn_ar = true, and
     //     delta-net-base.cpp routes to build_delta_net_fused instead. sparkinfer
     //     transcribed a dead path that disagrees with the live one.
+    //
+    // THE DECAYED STATE IS NOT WRITTEN BACK HERE. It used to be, and then step 4 read
+    // it straight back to add the rank-1 term — two full passes of stores over a
+    // [head_dim, head_dim] state per head, when only the second one is observable.
+    // Step 4 re-derives S*exp(g) instead, which is a multiply against a value already
+    // in shared memory and strictly cheaper than the store/load round trip it
+    // replaces. Per KDA layer that is head_dim*head_dim*n_head = 1.57M floats of
+    // stores removed, x69 KDA layers per token.
     float sk = 0.0f;
     for (int i = 0; i < head_dim; ++i) {
         const float sv = S[(size_t)j * head_dim + i] * s_ge[i];
-        S[(size_t)j * head_dim + i] = sv;
         sk += sv * s_k[i];
     }
-    s_sk[j] = sk;
-    __syncthreads();
 
-    // Step 3: d[j] = beta * (v[j] - sk[j]).
-    const float d_j = b * (vh[j] - s_sk[j]);
-    __syncthreads();          // all reads of s_sk done before overwrite
-    s_sk[j] = d_j;            // reuse the buffer as d
-    __syncthreads();
+    // Step 3: d[j] = beta * (v[j] - sk[j]). sk is this thread's own value; it never
+    // needed to travel through shared memory to get here.
+    const float d_j = b * (vh[j] - sk);
 
     // Step 4 + 5: rank-1 update on column j, then o[j] = sum_i S[i][j]*q[i].
+    //
+    // __fmul_rn / __fmaf_rn rather than `S[..]*s_ge[i] + s_k[i]*d_j`, because that
+    // expression has TWO multiplies feeding one add and the compiler is free to
+    // contract either one. Contracting the wrong one gives fma(S, ge, round(k*d)),
+    // which is not what the two-pass version computed. Pinning the intrinsics makes
+    // this exactly round(S*exp(g)) then a single fused k*d + that — bit-for-bit the
+    // value step 4 used to load back from memory.
     float o = 0.0f;
     for (int i = 0; i < head_dim; ++i) {
-        const float sv = S[(size_t)j * head_dim + i] + s_k[i] * d_j;
+        const float decayed = __fmul_rn(S[(size_t)j * head_dim + i], s_ge[i]);
+        const float sv = __fmaf_rn(s_k[i], d_j, decayed);
         S[(size_t)j * head_dim + i] = sv;
         o += sv * s_q[i];
     }
@@ -1096,8 +1111,8 @@ void kda_decode_step_f32(float* out, float* state,
     if (head_dim <= 0 || n_head <= 0) return;
     // One thread per state column. K3's head_dim is 128.
     const int T = head_dim;
-    // s_k, s_q, s_sk, s_ge
-    const size_t shm = (size_t)4 * head_dim * sizeof(float);
+    // s_k, s_q, s_ge. (s_sk is gone — it only ever carried a thread's own value.)
+    const size_t shm = (size_t)3 * head_dim * sizeof(float);
     kda_decode_step_kernel<128><<<(unsigned)n_head, T, shm, stream>>>(
         out, state, q, k, v, g, beta, head_dim);
 }
