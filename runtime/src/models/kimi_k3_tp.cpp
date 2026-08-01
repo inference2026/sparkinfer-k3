@@ -5,8 +5,13 @@
 #include "sparkinfer/kernels/kimi_k3.h"
 #include "sparkinfer/tp/shard.h"
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include <vector>
 #include <string>
 #include <utility>
@@ -134,6 +139,129 @@ bool kimi_k3_tp_init(const GGUF& g, const KimiK3Config& cfg, const K3PlanOptions
     return true;
 }
 
+
+// ---------------------------------------------------------------------------
+// Per-rank enqueue workers.
+//
+// WHY THIS EXISTS. Every phase was issued from ONE host thread looping over the
+// ranks, so the ~32 kernel launches a rank needs per layer went out 8 times in
+// series — 256 launches plus 16 cudaSetDevice per layer, all on the critical path.
+// Rank 0's stream drains almost immediately and then sits at the collective waiting
+// for the host to finish enqueueing rank 7. Measured on 8x H200 at ctx 128k: the
+// all-reduce costs 0.587 ms per layer against a 58.7 us NCCL data-movement floor —
+// a 10x gap that is arrival skew, not bandwidth, and 92 of those per token is ~53%
+// of decode.
+//
+// One thread per rank fixes the enqueue side: cudaSetDevice is per-THREAD state in
+// CUDA, so each worker binds its device once at start-up and never pays the switch
+// again, and eight threads pushing to eight different devices do not serialise on
+// the driver the way eight sequential loops on one thread do.
+//
+// WHAT IS AND IS NOT SHARED. A worker touches only its own KimiK3TPRank — its
+// weights, its state, its stream, its x/x_next. Nothing crosses ranks inside a
+// phase; that is exactly what the phase split is for, and it is why the collective
+// stays on the main thread between phases rather than being spread across workers.
+// The one piece of genuinely shared mutable state is the profiler singleton, which
+// is keyed by (tag, device) but writes a shared map — so SPARKINFER_K3_PROFILE=1
+// forces the serial path below rather than racing.
+class RankPool {
+public:
+    ~RankPool() { stop(); }
+
+    // n <= 1 is left unstarted on purpose: a single rank has nothing to overlap and
+    // the serial path is one fewer moving part.
+    // Devices are taken UP FRONT, not set afterwards: each worker binds its device
+    // as its first act, so a later setter would race the thread it is meant to
+    // configure and every worker would end up on device 0.
+    bool start(const std::vector<int>& devices) {
+        const int n = (int)devices.size();
+        if (n <= 1 || started_) return false;
+        n_ = n;
+        dev_ = devices;
+        ok_.assign((size_t)n, 0);
+        started_ = true;
+        for (int r = 0; r < n; ++r) workers_.emplace_back([this, r] { loop(r); });
+        return true;
+    }
+
+    void stop() {
+        if (!started_) return;
+        { std::lock_guard<std::mutex> lk(m_); quit_ = true; ++gen_; }
+        cv_job_.notify_all();
+        for (auto& t : workers_) if (t.joinable()) t.join();
+        workers_.clear();
+        started_ = false;
+    }
+
+    bool started() const { return started_; }
+
+    // Run fn(rank) on every rank in parallel; true iff every rank returned true.
+    // Blocks until all have finished, so the caller can rely on the same happens-
+    // before the serial loop gave it.
+    bool run(const std::function<bool(int)>& fn) {
+        std::unique_lock<std::mutex> lk(m_);
+        job_ = &fn;
+        pending_ = n_;
+        std::fill(ok_.begin(), ok_.end(), (char)0);
+        ++gen_;
+        cv_job_.notify_all();
+        cv_done_.wait(lk, [this] { return pending_ == 0; });
+        for (char c : ok_) if (!c) return false;
+        return true;
+    }
+
+private:
+    void loop(int r) {
+        // Bind this thread to its device ONCE. This is the launch-overhead win: the
+        // serial path paid a cudaSetDevice per rank per phase, 16 per layer.
+        cudaSetDevice(dev_[(size_t)r]);
+        unsigned long long seen = 0;
+        for (;;) {
+            const std::function<bool(int)>* f = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(m_);
+                cv_job_.wait(lk, [this, seen] { return quit_ || gen_ != seen; });
+                if (quit_) return;
+                seen = gen_;
+                f = job_;
+            }
+            const bool r_ok = (*f)(r);
+            {
+                std::lock_guard<std::mutex> lk(m_);
+                ok_[(size_t)r] = r_ok ? (char)1 : (char)0;
+                if (--pending_ == 0) cv_done_.notify_one();
+            }
+        }
+    }
+
+    std::vector<std::thread> workers_;
+    std::vector<char> ok_;
+    std::vector<int> dev_;
+    std::mutex m_;
+    std::condition_variable cv_job_, cv_done_;
+    const std::function<bool(int)>* job_ = nullptr;
+    unsigned long long gen_ = 0;
+    int pending_ = 0, n_ = 0;
+    bool quit_ = false, started_ = false;
+};
+
+// One pool for the process. The driver is called once per token on one KimiK3TP, so
+// a function-local static is enough and avoids changing the public struct layout.
+RankPool& rank_pool() { static RankPool p; return p; }
+
+// Opt OUT, not in: the parallel path is the point of the change. Forced serial when
+// profiling (the profiler map is not thread-safe) or when SPARKINFER_K3_TP_SERIAL=1,
+// which exists so a bisect can tell "the parallel enqueue broke it" from "something
+// else broke it" without a rebuild.
+bool tp_serial_enqueue() {
+    static const bool v = [] {
+        const char* s = std::getenv("SPARKINFER_K3_TP_SERIAL");
+        const char* p = std::getenv("SPARKINFER_K3_PROFILE");
+        return (s && s[0] == '1') || (p && p[0] == '1');
+    }();
+    return v;
+}
+
 bool kimi_k3_tp_forward_token(KimiK3TP& p, int token_id, float* out_logits) {
     if (p.ranks.empty() || !p.coll) return false;
     const KimiK3Config& cfg = p.cfg;
@@ -144,6 +272,15 @@ bool kimi_k3_tp_forward_token(KimiK3TP& p, int token_id, float* out_logits) {
     // as the single-GPU path, and forgetting it here fails on token 2 rather than
     // token 1, because max_ckpt is exactly one token's worth of checkpoints.
     for (auto& R : p.ranks) R.state.n_ckpt = 0;
+
+    // Bring the workers up on the first token and leave them up: 93 layers x 2
+    // phases x 8 ranks would otherwise be 1488 thread spawns per token.
+    const bool parallel = !tp_serial_enqueue() && tp_size > 1;
+    if (parallel && !rank_pool().started()) {
+        std::vector<int> devs((size_t)tp_size);
+        for (int r = 0; r < tp_size; ++r) devs[(size_t)r] = p.ranks[(size_t)r].device;
+        rank_pool().start(devs);
+    }
 
     for (auto& R : p.ranks) {
         if (cudaSetDevice(R.device) != cudaSuccess) return false;
@@ -159,12 +296,22 @@ bool kimi_k3_tp_forward_token(KimiK3TP& p, int token_id, float* out_logits) {
         // phase boundary is where a fully-sharded build WOULD reduce, and keeping
         // the call sites is what makes that a one-line change rather than a
         // re-split of the forward.
-        for (auto& R : p.ranks) {
-            if (cudaSetDevice(R.device) != cudaSuccess) return false;
+        // Enqueued in parallel, one thread per rank — see RankPool. Each worker
+        // already owns its device, so there is no cudaSetDevice on this path at all.
+        auto phase12 = [&p, layer](int r) -> bool {
+            KimiK3TPRank& R = p.ranks[(size_t)r];
             if (!kimi_k3_forward_layer_phase(R.fwd, layer, K3LayerPhase::Attn,
                                              R.x, R.x_next)) return false;
-            if (!kimi_k3_forward_layer_phase(R.fwd, layer, K3LayerPhase::FfnPartial,
-                                             R.x, R.x_next)) return false;
+            return kimi_k3_forward_layer_phase(R.fwd, layer, K3LayerPhase::FfnPartial,
+                                               R.x, R.x_next);
+        };
+        if (parallel) {
+            if (!rank_pool().run(phase12)) return false;
+        } else {
+            for (int r = 0; r < tp_size; ++r) {
+                if (cudaSetDevice(p.ranks[(size_t)r].device) != cudaSuccess) return false;
+                if (!phase12(r)) return false;
+            }
         }
 
         // --- the collective -------------------------------------------------
@@ -216,11 +363,20 @@ bool kimi_k3_tp_forward_token(KimiK3TP& p, int token_id, float* out_logits) {
         }
 
         // --- phase 3 on every rank ------------------------------------------
-        for (auto& R : p.ranks) {
-            if (cudaSetDevice(R.device) != cudaSuccess) return false;
+        auto phase3 = [&p, layer](int r) -> bool {
+            KimiK3TPRank& R = p.ranks[(size_t)r];
             if (!kimi_k3_forward_layer_phase(R.fwd, layer, K3LayerPhase::FfnFinish,
                                              R.x, R.x_next)) return false;
-            std::swap(R.x, R.x_next);
+            std::swap(R.x, R.x_next);   // this rank's buffers only
+            return true;
+        };
+        if (parallel) {
+            if (!rank_pool().run(phase3)) return false;
+        } else {
+            for (int r = 0; r < tp_size; ++r) {
+                if (cudaSetDevice(p.ranks[(size_t)r].device) != cudaSuccess) return false;
+                if (!phase3(r)) return false;
+            }
         }
     }
 
